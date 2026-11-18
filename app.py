@@ -1,504 +1,380 @@
 """
-Mobile NOC Agent: Streamlit front end.
+Mobile NOC Agent: web server for the React + TypeScript front end (frontend/).
 
-Top: network health at a glance. Left: the investigation, with a progress
-strip, every tool call the agent made, and the approval card when it
-proposes a change. Right: a clickable sector map coloured by handover
-success, the selected cell's KPI trend, alarms, audit log and (in presenter
-mode) the answer. Launched in Cloudera AI Workbench by launch_app.py.
+The browser talks to a small JSON API here; nothing in this file changes how
+the agent, its tools or the synthetic network behave. Each browser tab gets
+its own session (synthetic network, agent thread, audit log). An agent run happens in a worker thread and reports
+progress as server-sent events, so the page stays live while the agent works
+and a reload does not cut the run short.
+
+The same process serves the built front end (frontend/dist), so the whole app
+runs on one port. Launched in Cloudera AI Workbench by launch_app.py.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import secrets
+import threading
+import time
 import uuid
-from html import escape
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
-import pandas as pd
-import streamlit as st
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from langchain_core.language_models import BaseChatModel
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
+from pydantic import BaseModel, Field
 
-from src.agent import build_agent, open_checkpointer, pending_interrupts, run_config, strip_reasoning
-from src.config import TokenUnavailableError, load_settings
+from src.agent import build_agent, open_checkpointer, pending_interrupts, run_config
+from src.config import PROJECT_ROOT, Settings, TokenUnavailableError, load_settings
 from src.context import DemoContext
 from src.llm import build_chat_model
+from src.network.oss import UnknownCellError
 from src.network.scenarios import DEFAULT_SCENARIO, SCENARIOS, SERVING_CELL
-from src.ui import charts, style
+from src.ui import views
 
-st.set_page_config(page_title="Mobile NOC Agent", page_icon=":material/cell_tower:", layout="wide")
-style.inject_css()
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
-SAMPLE_QUESTIONS = [
-    "Handover success on GNB1042-C1 dropped this morning. Why?",
-    "Which cells have degraded KPIs in the last hour?",
-    "Is any active alarm affecting customers right now?",
-]
+SESSION_IDLE_S = 6 * 3600   # sessions untouched this long are dropped
+MAX_SESSIONS = 200
+EVENT_POLL_S = 0.2
+KEEPALIVE_S = 15            # comment lines keep proxies from closing a quiet stream
 
-# Shown instead of SAMPLE_QUESTIONS once the incident is resolved.
-FOLLOW_UP_QUESTIONS = [
-    "Write the ticket note for this incident.",
-    "Are any cells below target right now?",
-    "Check the PCIs within two hops of SC1188-C1 for any remaining conflicts.",
-]
-
-TOOL_ICONS = {
-    "get_network_summary": ":material/lan:",
-    "get_alarms": ":material/notifications_active:",
-    "get_kpis": ":material/monitoring:",
-    "get_ho_relations": ":material/swap_horiz:",
-    "get_neighbors": ":material/hub:",
-    "get_cell_config": ":material/tune:",
-    "get_cm_changes": ":material/history:",
-    "run_python": ":material/terminal:",
-    "propose_cm_change": ":material/edit_note:",
-}
-
-# Investigation stages and the tools that show each one has happened.
-STAGES = [
-    ("Triage", {"get_network_summary", "get_alarms", "get_kpis"}),
-    ("Evidence", {"get_ho_relations", "get_neighbors", "get_cell_config"}),
-    ("Analysis", {"run_python"}),
-    ("History", {"get_cm_changes"}),
-    ("Proposal", {"propose_cm_change"}),
-]
+MISSING_BUILD = """<!doctype html><title>Mobile NOC Agent</title>
+<body style="font-family:system-ui;background:#ffffff;color:#1b2733;padding:2rem">
+<h1>Front end not built</h1>
+<p>Run <code>npm ci</code> and <code>npm run build</code> in <code>frontend/</code>, then reload.</p>"""
 
 
-@st.cache_resource
-def checkpointer():
-    return open_checkpointer()
-
-
-settings = load_settings()
-
-
-def new_session() -> None:
-    sid = uuid.uuid4().hex[:8]
-    st.session_state.thread_id = f"noc-{sid}"
-    st.session_state.ctx = DemoContext.create(settings, sid)
-    st.session_state.last_error = None
-    st.session_state.cell = SERVING_CELL
-    st.session_state.last_pick = None
-
-
-if "ctx" not in st.session_state:
-    new_session()
-ctx: DemoContext = st.session_state.ctx
-cfg = run_config(st.session_state.thread_id)
-
-
-def get_agent():
-    """Returns (agent, setup_error). Built per rerun so the model client
-    always carries the current workload token."""
-    if not settings.llm_configured:
-        return None, "Set CAII_BASE_URL and CAII_MODEL_NAME to connect a model endpoint."
-    try:
-        return build_agent(ctx, build_chat_model(settings), checkpointer()), None
-    except TokenUnavailableError as exc:
-        return None, str(exc)
-
-
-def approver_name() -> str:
-    try:
-        headers = st.context.headers
-        for key in ("Remote-User", "X-Forwarded-User", "X-Auth-Request-User"):
-            if headers.get(key):
-                return headers[key]
-    except AttributeError:
-        pass
+def approver_name(headers: Mapping[str, str]) -> str:
+    """Who approved a change, from the identity header the proxy sets."""
+    for key in ("Remote-User", "X-Forwarded-User", "X-Auth-Request-User"):
+        if headers.get(key):
+            return headers[key]
     return os.environ.get("HADOOP_USER_NAME") or "operator"
 
 
-def text_of(content) -> str:
-    if isinstance(content, list):
-        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
-    return content or ""
+@dataclass
+class Run:
+    """One agent run (a question or an approval decision) and the progress
+    events it has produced. The browser follows it through GET .../events."""
+
+    id: str
+    question: str | None
+    snapshot: dict[str, Any]          # the conversation as it was when the run started
+    steps: list | None = None         # latest progress strip
+    events: list[dict[str, Any]] = field(default_factory=list)
+    done: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def emit(self, event: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            self.events.append({"id": f"{self.id}:{len(self.events)}", "event": event, "data": data})
+            if event == "done":
+                self.done = True
+
+    def since(self, index: int) -> list[dict[str, Any]]:
+        with self._lock:
+            return self.events[index:]
 
 
-def short_args(args: dict) -> str:
-    shown = {k: v for k, v in args.items() if k not in ("code", "reason")}
-    return ", ".join(f"{k}={v!r}" for k, v in shown.items())
+@dataclass
+class Session:
+    key: str                          # unguessable id the browser holds
+    thread_id: str
+    ctx: DemoContext
+    last_error: str | None = None
+    run: Run | None = None
+    touched: float = field(default_factory=time.monotonic)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def running(self) -> bool:
+        return self.run is not None and not self.run.done
 
 
-def step_label(msg) -> str | None:
-    if isinstance(msg, AIMessage):
-        if msg.tool_calls:
-            return " · ".join(f"Calling `{tc['name']}({short_args(tc['args'])})`" for tc in msg.tool_calls)
-        if strip_reasoning(text_of(msg.content)):
-            return "Writing the answer"
-    if isinstance(msg, ToolMessage):
-        return f"`{msg.name}` returned {len(text_of(msg.content))} characters"
-    return None
+class Question(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
 
 
-def run(agent, payload, history: list, progress_slot, hide_while_running=None) -> None:
-    """Streams one agent run, redrawing the progress strip as each message arrives."""
-    st.session_state.last_error = None
-    if hide_while_running is not None:
-        hide_while_running.empty()
-    live = list(history)
-    with st.status("Agent working", expanded=True) as status:
+class Decision(BaseModel):
+    approved: bool
+    comment: str = Field(default="", max_length=1000)
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"id: {event['id']}\nevent: {event['event']}\ndata: {json.dumps(event['data'], default=str)}\n\n"
+
+
+def create_app(settings: Settings | None = None,
+               model_factory: Callable[[Settings], BaseChatModel] | None = None) -> FastAPI:
+    """The web app. Tests pass their own settings and a scripted model."""
+    settings = settings or load_settings()
+    make_model = model_factory or build_chat_model
+    checkpointer = open_checkpointer()
+    sessions: dict[str, Session] = {}
+    sessions_lock = threading.Lock()
+
+    app = FastAPI(title="Mobile NOC Agent", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
+
+    # --- sessions ------------------------------------------------------------
+
+    def drop(session: Session) -> None:
+        sessions.pop(session.key, None)
+        checkpointer.delete_thread(session.thread_id)
+
+    def new_session() -> Session:
+        sid = uuid.uuid4().hex[:8]
+        session = Session(key=secrets.token_urlsafe(18), thread_id=f"noc-{sid}",
+                          ctx=DemoContext.create(settings, sid))
+        with sessions_lock:
+            now = time.monotonic()
+            for old in sorted((s for s in sessions.values() if not s.running), key=lambda s: s.touched):
+                if now - old.touched > SESSION_IDLE_S or len(sessions) >= MAX_SESSIONS:
+                    drop(old)
+            sessions[session.key] = session
+        return session
+
+    def get_session(key: str) -> Session:
+        with sessions_lock:
+            session = sessions.get(key)
+        if session is None:
+            raise HTTPException(404, "Unknown session. Start a new one.")
+        session.touched = time.monotonic()
+        return session
+
+    def get_agent(session: Session):
+        """Returns (agent, setup_error). Built per request so the model client
+        always carries the current workload token."""
+        if not settings.llm_configured:
+            return None, "Set CAII_BASE_URL and CAII_MODEL_NAME to connect a model endpoint."
         try:
-            for update in agent.stream(payload, cfg, stream_mode="updates"):
+            return build_agent(session.ctx, make_model(settings), checkpointer), None
+        except TokenUnavailableError as exc:
+            return None, str(exc)
+
+    def require_agent(session: Session):
+        agent, setup_error = get_agent(session)
+        if agent is None:
+            raise HTTPException(503, f"Model endpoint not ready. {setup_error}")
+        return agent
+
+    def read_conversation(session: Session, agent) -> tuple[list, list]:
+        if agent is None:
+            return [], []
+        cfg = run_config(session.thread_id)
+        snap = agent.get_state(cfg)
+        messages = snap.values.get("messages", []) if snap.values else []
+        return messages, pending_interrupts(agent, cfg)
+
+    def conversation(session: Session, messages: list, interrupts: list) -> dict[str, Any]:
+        return views.conversation(messages, interrupts, session.ctx.sandbox.name, settings.llm_max_tokens)
+
+    # --- agent runs ----------------------------------------------------------
+
+    def execute(session: Session, run: Run, agent, payload, history: list) -> None:
+        """Streams one agent run, publishing a step label per message and the
+        progress strip after every graph update."""
+        live = list(history)
+        try:
+            for update in agent.stream(payload, run_config(session.thread_id), stream_mode="updates"):
                 for node, data in update.items():
                     if node == "__interrupt__" or not isinstance(data, dict):
                         continue
                     for msg in data.get("messages", []):
                         live.append(msg)
-                        label = step_label(msg)
+                        label = views.step_label(msg)
                         if label:
-                            status.write(label)
-                    style.progress(investigation_steps(live, False), progress_slot)
-            status.update(label="Done", state="complete", expanded=False)
+                            run.emit("step", {"label": label})
+                    run.steps = views.investigation_steps(live, False)
+                    run.emit("progress", {"steps": run.steps})
         except GraphRecursionError:
-            st.session_state.last_error = "The agent used too many steps without finishing. Ask a narrower question."
+            session.last_error = "The agent used too many steps without finishing. Ask a narrower question."
         except Exception as exc:  # noqa: BLE001 - endpoint/auth errors belong in the UI
-            st.session_state.last_error = f"{type(exc).__name__}: {exc}"
-    st.rerun()
+            session.last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            run.emit("done", {"error": session.last_error})
 
+    def start_run(session: Session, agent, payload, question: str | None,
+                  messages: list, interrupts: list) -> Run:
+        """Caller holds session.lock and has checked no run is active."""
+        run = Run(id=secrets.token_hex(4), question=question,
+                  snapshot=conversation(session, messages, interrupts))
+        session.run = run
+        session.last_error = None
+        threading.Thread(target=execute, args=(session, run, agent, payload, messages),
+                         name=f"agent-{session.thread_id}", daemon=True).start()
+        return run
 
-def investigation_steps(messages: list, waiting_for_approval: bool) -> list[tuple[str, str]]:
-    """Progress strip states, derived from the tools the agent has called."""
-    calls = [tc["name"] for m in messages if isinstance(m, AIMessage) for tc in m.tool_calls]
-    called = set(calls)
-    steps = [(label, "done" if called & tools else "todo") for label, tools in STAGES]
+    # --- API -----------------------------------------------------------------
 
-    decision = next((text_of(m.content) for m in reversed(messages)
-                     if isinstance(m, ToolMessage) and m.name == "propose_cm_change"
-                     and text_of(m.content).startswith(("APPLIED", "The engineer REJECTED"))), "")
-    if waiting_for_approval:
-        steps[-1] = ("Proposal", "done")
-        steps.append(("Awaiting", "active"))
-    elif decision.startswith("APPLIED"):
-        steps.append(("Approved", "done"))
-    elif decision:
-        steps.append(("Rejected", "stopped"))
-    else:
-        steps.append(("Approval", "todo"))
+    @app.post("/api/sessions", status_code=201)
+    def create_session() -> dict[str, str]:
+        return {"session_id": new_session().key}
 
-    applied_at = max((i for i, m in enumerate(messages) if isinstance(m, ToolMessage)
-                      and m.name == "propose_cm_change" and text_of(m.content).startswith("APPLIED")), default=None)
-    verified = applied_at is not None and any(
-        isinstance(m, AIMessage) and any(tc["name"] == "get_kpis" for tc in m.tool_calls)
-        for m in messages[applied_at:])
-    steps.append(("Verified", "done" if verified else "todo"))
-    return steps
+    @app.delete("/api/sessions/{key}", status_code=204)
+    def delete_session(key: str) -> Response:
+        session = get_session(key)
+        if session.running:
+            raise HTTPException(409, "The agent is still working. Wait for it to finish.")
+        with sessions_lock:
+            drop(session)
+        return Response(status_code=204)
 
-
-def render_tool_call(tc: dict, result: ToolMessage | None) -> None:
-    label = f"{tc['name']}({short_args(tc['args'])})"
-    pending = result is None
-    with st.expander(label, expanded=False, icon=TOOL_ICONS.get(tc["name"], ":material/build:")):
-        if tc["name"] == "run_python":
-            st.caption(f"Sandbox: {ctx.sandbox.name} · datasets: {', '.join(tc['args'].get('datasets') or []) or 'none'}")
-            st.code(tc["args"].get("code", ""), language="python")
-        if pending:
-            st.caption("Waiting for the engineer's decision.")
-            return
-        out = text_of(result.content)
-        if tc["name"] == "run_python" or out.lstrip().startswith("{"):
-            st.code(out, language="text")
+    @app.get("/api/sessions/{key}/state")
+    def state(key: str, presenter: bool = False) -> dict[str, Any]:
+        """Everything the page shows, in one response."""
+        session = get_session(key)
+        ctx = session.ctx
+        agent, setup_error = get_agent(session)
+        run = session.run if session.running else None
+        if run is not None:
+            # The run thread is writing the conversation; show it as it was
+            # when the run started (the browser follows the run's events).
+            conv = dict(run.snapshot, approval=None)
+            if run.steps:
+                conv["steps"] = run.steps
         else:
-            st.markdown(out)
+            conv = conversation(session, *read_conversation(session, agent))
 
+        health = views.cell_health(ctx.oss)
+        active_alarms = ctx.oss.get_alarms(active_only=True)
+        # Resolved: a change was approved, the agent re-checked the KPIs, and every cell is back on target.
+        resolved = (run is None and ctx.changes_applied > 0 and conv["steps"][-1][1] == "done"
+                    and not views.unhealthy_cells(health))
+        entries = ctx.audit.entries
+        return {
+            "thread_id": session.thread_id,
+            "header": {
+                "network_time": ctx.network_time,
+                "date": f"{ctx.oss.day_start:%d %b %Y}",
+                "model": settings.caii_model_name or None,
+                "sandbox": ctx.sandbox.name,
+                "sandbox_isolated": ctx.sandbox.isolated,
+                "live": agent is not None,
+            },
+            "scenario": {"title": SCENARIOS[DEFAULT_SCENARIO].title},
+            "setup_error": setup_error,
+            "last_error": session.last_error,
+            "metrics": views.metrics(health, len(active_alarms), ctx.changes_applied),
+            **conv,
+            "resolved": resolved,
+            "resolution": views.resolution(ctx) if resolved else None,
+            "suggestions": views.FOLLOW_UP_QUESTIONS if resolved else views.SAMPLE_QUESTIONS,
+            "network": {
+                "cells": health,
+                "conflicts": ctx.oss.pci_conflicts() if presenter else None,
+                "default_cell": SERVING_CELL,
+                "ho_target_pct": views.HO_TARGET_PCT,
+                "ho_critical_pct": views.HO_CRITICAL_PCT,
+            },
+            "alarms": {"items": views.sorted_alarms(ctx.oss.get_alarms()), "active": len(active_alarms)},
+            "audit": {"count": len(entries), "lines": views.audit_lines(entries)},
+            "presenter": views.presenter_view(ctx.oss) if presenter else None,
+            "run": {"active": run is not None, "question": run.question if run else None},
+        }
 
-def render_empty_answer(m: AIMessage, raw: str) -> None:
-    """A reply with no visible answer: say why instead of showing nothing."""
-    if (m.response_metadata or {}).get("finish_reason") == "length":
-        why = (f"The model ran out of tokens (LLM_MAX_TOKENS={settings.llm_max_tokens}) before it answered. "
-               "Raise LLM_MAX_TOKENS or ask a narrower question.")
-    elif raw.strip():
-        why = "The model only reasoned and gave no answer. Ask again or rephrase the question."
+    @app.get("/api/sessions/{key}/cells/{cell_id}")
+    def cell(key: str, cell_id: str, presenter: bool = False) -> dict[str, Any]:
+        session = get_session(key)
+        try:
+            return views.cell_detail(session.ctx.oss, cell_id, presenter)
+        except UnknownCellError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/sessions/{key}/messages", status_code=202)
+    def ask(key: str, body: Question) -> dict[str, str]:
+        session = get_session(key)
+        question = body.question.strip()
+        if not question:
+            raise HTTPException(422, "Ask a question.")
+        agent = require_agent(session)
+        with session.lock:
+            if session.running:
+                raise HTTPException(409, "The agent is already working. Wait for it to finish.")
+            messages, interrupts = read_conversation(session, agent)
+            if interrupts:
+                raise HTTPException(409, "Approve or reject the change first.")
+            payload = {"messages": [{"role": "user", "content": question}]}
+            run = start_run(session, agent, payload, question, messages, interrupts)
+        return {"run_id": run.id}
+
+    @app.post("/api/sessions/{key}/decision", status_code=202)
+    def decide(key: str, body: Decision, request: Request) -> dict[str, str]:
+        session = get_session(key)
+        agent = require_agent(session)
+        with session.lock:
+            if session.running:
+                raise HTTPException(409, "The agent is already working. Wait for it to finish.")
+            messages, interrupts = read_conversation(session, agent)
+            if not interrupts:
+                raise HTTPException(409, "No change is waiting for approval.")
+            decision = {"approved": body.approved, "comment": body.comment, "approver": approver_name(request.headers)}
+            run = start_run(session, agent, Command(resume=decision), None, messages, interrupts)
+        return {"run_id": run.id}
+
+    @app.get("/api/sessions/{key}/events")
+    async def events(key: str, request: Request) -> StreamingResponse:
+        """Server-sent events for the current run: step, progress, then done.
+        A reconnect (Last-Event-ID) resumes where it left off."""
+        session = get_session(key)
+        run = session.run
+        start = 0
+        last = request.headers.get("last-event-id", "")
+        if run is not None and last.startswith(f"{run.id}:"):
+            try:
+                start = int(last.split(":", 1)[1]) + 1
+            except ValueError:
+                start = 0
+
+        async def stream():
+            yield "retry: 3000\n\n"
+            if run is None:
+                yield _sse({"id": "none", "event": "done", "data": {"error": None}})
+                return
+            index, quiet = start, 0.0
+            while True:
+                batch = run.since(index)
+                for event in batch:
+                    yield _sse(event)
+                    if event["event"] == "done":
+                        return
+                index += len(batch)
+                if await request.is_disconnected():
+                    return
+                await asyncio.sleep(EVENT_POLL_S)
+                quiet = 0.0 if batch else quiet + EVENT_POLL_S
+                if quiet >= KEEPALIVE_S:
+                    quiet = 0.0
+                    yield ": keep-alive\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/sessions/{key}/audit.jsonl")
+    def audit_log(key: str) -> Response:
+        session = get_session(key)
+        body = "\n".join(json.dumps(e, default=str) for e in session.ctx.audit.entries)
+        return Response(body, media_type="application/x-ndjson", headers={
+            "Content-Disposition": f'attachment; filename="audit-{session.thread_id}.jsonl"'})
+
+    # --- front end -----------------------------------------------------------
+
+    if (FRONTEND_DIST / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
     else:
-        why = "The model returned an empty reply. Ask again or rephrase the question."
-    with st.chat_message("assistant", avatar=":material/support_agent:"):
-        st.warning(why, icon=":material/report:")
-        if raw.strip():
-            with st.expander("Model reasoning", icon=":material/psychology:"):
-                st.text(raw[-6000:])
+        @app.get("/", include_in_schema=False)
+        def missing_build() -> HTMLResponse:
+            return HTMLResponse(MISSING_BUILD, status_code=503)
+
+    return app
 
 
-def render_transcript(messages: list) -> None:
-    results = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
-    for m in messages:
-        if isinstance(m, HumanMessage):
-            with st.chat_message("user", avatar=":material/person:"):
-                st.markdown(text_of(m.content))
-        elif isinstance(m, AIMessage):
-            raw = text_of(m.content)
-            text = strip_reasoning(raw)
-            if not text and not m.tool_calls:
-                render_empty_answer(m, raw)
-                continue
-            with st.chat_message("assistant", avatar=":material/support_agent:"):
-                if text:
-                    st.markdown(text)
-                for tc in m.tool_calls:
-                    render_tool_call(tc, results.get(tc["id"]))
-
-
-def render_approval(intr) -> dict | None:
-    """Approval card. Returns the engineer's decision once they click."""
-    p = intr.value
-    key = f"{p['cell_id']}-{p['attribute']}-{p['proposed_value']}-{p['network_time']}"
-    style.approval_summary(p)
-    with st.expander("Configuration diff", expanded=True, icon=":material/difference:"):
-        st.code(p["diff"], language="diff")
-    comment = st.text_input("Comment (optional)", key=f"comment-{key}", placeholder="e.g. CR-4471, checked with RF planning")
-    approve, reject = st.columns(2)
-    if approve.button("Approve and apply", type="primary", key=f"approve-{key}", width="stretch",
-                      icon=":material/check_circle:"):
-        return {"approved": True, "comment": comment, "approver": approver_name()}
-    if reject.button("Reject", key=f"reject-{key}", width="stretch", icon=":material/cancel:"):
-        return {"approved": False, "comment": comment, "approver": approver_name()}
-    return None
-
-
-def render_resolution() -> None:
-    """Closing card once the fix is verified: what changed, who approved it, the effect."""
-    approved = [e for e in ctx.audit.entries if e.get("kind") == "cm_change" and e.get("decision") == "approved"]
-    if not approved:
-        return
-    last = approved[-1]
-    kpis = ctx.oss.get_kpis(SERVING_CELL)
-    before = [r for r in kpis if r["rop_start"] < last["network_time"]]
-    effect = (f"HO success on {SERVING_CELL}: {before[-1]['ho_sr_pct']:.1f}% → {kpis[-1]['ho_sr_pct']:.1f}%"
-              if before else "")
-    style.resolution(
-        f"{last['cell_id']} {last['attribute']} {last['old']} → {last['new']}",
-        f"approved by {last.get('approver', 'operator')} at {last['network_time']}",
-        effect,
-    )
-
-
-def change_events(cell: str, presenter: bool) -> list[dict]:
-    """CM changes on this cell or its neighbours, for markers on the KPI chart.
-    Outside presenter mode only the agent's own changes are marked, so the
-    chart doesn't give the root cause away."""
-    nearby = {cell, *ctx.oss.net.neighbors(cell, ctx.oss.now)}
-    events = []
-    for c in ctx.oss.get_cm_changes():
-        if c["cell_id"] not in nearby or not (presenter or str(c["source"]).startswith("noc-agent")):
-            continue
-        if c["change"] == "cell created":
-            short = full = f"{c['cell_id']} created"
-        else:
-            short = f"{c['change']} {c['old_value']}→{c['new_value']}"
-            full = f"{c['cell_id']} {short}"
-        events.append({"time": c["time"], "short": short, "label": full})
-    return events
-
-
-# Changes smaller than this (percentage points) are ROP-to-ROP noise, so the
-# metric tiles show them in grey instead of red or green.
-NOISE_PTS = {"ho_sr_pct": 1.0, "drop_rate_pct": 0.1}
-
-
-def vs_night(latest, night: pd.DataFrame, col: str, noise: float, color: str, decimals: int):
-    """Delta text and colour for a metric tile, against the pre-fault night average."""
-    if night.empty:
-        return None, "off"
-    diff = latest[col] - night[col].mean()
-    return f"{diff:+.{decimals}f}", ("off" if abs(diff) < noise else color)
-
-
-def picked_on_map() -> str | None:
-    state = st.session_state.get("network_map")
-    try:
-        rows = state["selection"][charts.PICK]
-    except (KeyError, TypeError):
-        return None
-    return rows[0].get("cell_id") if rows else None
-
-
-# --- state ------------------------------------------------------------------
-
-agent, setup_error = get_agent()
-messages, interrupts = [], []
-if agent is not None:
-    snap = agent.get_state(cfg)
-    messages = snap.values.get("messages", []) if snap.values else []
-    interrupts = pending_interrupts(agent, cfg)
-
-health = charts.cell_health(ctx.oss)
-unhealthy = health[health["status"].isin(["Degraded", "Critical"])]
-steps = investigation_steps(messages, bool(interrupts))
-# Resolved: a change was approved, the agent re-checked the KPIs, and every cell is back on target.
-resolved = ctx.changes_applied > 0 and steps[-1][1] == "done" and unhealthy.empty
-
-# A run starts at the end of the script, after the network panels are drawn,
-# so the map and KPIs stay on screen while the agent works.
-pending_run = None
-
-# --- sidebar -------------------------------------------------------------
-
-with st.sidebar:
-    st.markdown("#### :material/science: Scenario")
-    with st.container(border=True):
-        st.markdown(f"**{SCENARIOS[DEFAULT_SCENARIO].title}**")
-        st.caption("Synthetic lab: 12 gNBs, 36 macro cells and one small cell. No real network is connected.")
-    presenter = st.toggle("Presenter mode", key="presenter", help="Reveals the root cause on the map, the KPI chart and a Presenter tab.")
-    if st.button("Reset scenario", width="stretch", icon=":material/restart_alt:"):
-        new_session()
-        st.rerun()
-
-    st.markdown("#### :material/chat: " + ("Follow up" if resolved else "Try asking"))
-    for q in FOLLOW_UP_QUESTIONS if resolved else SAMPLE_QUESTIONS:
-        if st.button(q, width="stretch", disabled=agent is None or bool(interrupts)):
-            st.session_state.queued_question = q
-            st.rerun()
-
-    st.markdown("#### :material/shield: Sandbox")
-    if ctx.sandbox.isolated:
-        st.caption(f"`{ctx.sandbox.name}`: isolated microVM per call.")
-    else:
-        st.caption(f"`{ctx.sandbox.name}`: subprocess with CPU and memory limits. Not a security boundary; "
-                   "set E2B_API_KEY for an isolated sandbox.")
-
-# --- header and network health ---------------------------------------------
-
-style.header(ctx.network_time, f"{ctx.oss.day_start:%d %b %Y}", settings.caii_model_name,
-             ctx.sandbox.name, live=agent is not None)
-
-active_alarms = ctx.oss.get_alarms(active_only=True)
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Cells in service", len(health), border=True)
-m2.metric("Network HO success", f"{health['ho_sr_pct'].mean():.1f}%", border=True,
-          help="Mean across cells, latest complete 15-minute ROP")
-m3.metric("Cells below target", len(unhealthy), border=True,
-          help=f"Handover success under {charts.HO_TARGET_PCT:.0f}% in the latest ROP: "
-               + (", ".join(unhealthy["cell_id"]) or "none"))
-m4.metric("Active alarms", len(active_alarms), border=True)
-m5.metric("Changes by agent", ctx.changes_applied, border=True,
-          help="Configuration changes applied after an engineer approved them")
-
-chat_col, side_col = st.columns([11, 9], gap="large")
-
-# --- investigation ---------------------------------------------------------
-
-with chat_col:
-    style.section("Investigation", f"thread {st.session_state.thread_id}")
-    progress_slot = st.empty()
-    style.progress(steps, progress_slot)
-    if setup_error:
-        st.warning(f"Model endpoint not ready. {setup_error}", icon=":material/link_off:")
-
-    intro_slot = st.empty()
-    if not messages:
-        with intro_slot:
-            style.empty_state("Ask the agent about the network",
-                              "Pick a question on the left or type one below. The agent gathers evidence, "
-                              "analyses it in a sandbox and proposes a fix for you to approve.")
-    render_transcript(messages)
-
-    if st.session_state.last_error:
-        st.error(st.session_state.last_error, icon=":material/error:")
-
-    for intr in interrupts[:1]:
-        decision = render_approval(intr)
-        if decision is not None:
-            pending_run = (Command(resume=decision), None)
-
-    if resolved:
-        render_resolution()
-
-    run_area = st.container()
-    queued = st.session_state.pop("queued_question", None)
-    typed = st.chat_input(
-        "Approve or reject the change first" if interrupts
-        else "Ask a follow-up question" if resolved else "Ask the NOC agent",
-        disabled=agent is None or bool(interrupts),
-    )
-    question = typed or queued
-    if question and agent is not None and not interrupts:
-        pending_run = ({"messages": [{"role": "user", "content": question}]}, question)
-
-# --- network panels --------------------------------------------------------
-
-with side_col:
-    tab_names = ["Network", "Alarms", f"Audit ({len(ctx.audit.entries)})"] + (["Presenter"] if presenter else [])
-    tabs = st.tabs(tab_names)
-
-    with tabs[0]:
-        picked = picked_on_map()
-        if picked and picked != st.session_state.last_pick:
-            st.session_state.last_pick = picked
-            st.session_state.cell = picked
-
-        style.section("Radio network", "click a sector to inspect it")
-        st.altair_chart(
-            charts.network_map(health, st.session_state.cell, ctx.oss.pci_conflicts() if presenter else None),
-            on_select="rerun", selection_mode=charts.PICK, key="network_map", width="stretch", theme=None,
-        )
-
-        cells = sorted(health["cell_id"])
-        cell = st.selectbox("Cell", cells, key="cell")
-        kpis = pd.DataFrame(ctx.oss.get_kpis(cell))
-        if not kpis.empty:
-            latest = kpis.iloc[-1]
-            night = kpis[kpis["rop_start"] < "07:00"]
-            recent = kpis.tail(24)
-            ho_delta, ho_color = vs_night(latest, night, "ho_sr_pct", NOISE_PTS["ho_sr_pct"], "normal", 1)
-            drop_delta, drop_color = vs_night(latest, night, "drop_rate_pct", NOISE_PTS["drop_rate_pct"], "inverse", 2)
-            k1, k2, k3 = st.columns(3)
-            k1.metric("HO success", f"{latest['ho_sr_pct']:.1f}%", ho_delta, delta_color=ho_color,
-                      chart_data=recent["ho_sr_pct"], chart_type="line", border=True)
-            k2.metric("Drop rate", f"{latest['drop_rate_pct']:.2f}%", drop_delta, delta_color=drop_color,
-                      chart_data=recent["drop_rate_pct"], chart_type="line", border=True)
-            k3.metric("PRB util DL", f"{latest['prb_util_dl_pct']:.0f}%", delta_color="off",
-                      chart_data=recent["prb_util_dl_pct"], chart_type="area", border=True)
-            st.caption("Change in percentage points vs the 00:00-07:00 average, before the fault. "
-                       "Grey means within normal ROP-to-ROP variation.")
-
-            style.section(f"Handover success · {cell}", f"15-min ROPs · latest {latest['rop_start']}")
-            st.altair_chart(charts.kpi_trend(kpis, ctx.oss.day_start, change_events(cell, presenter)),
-                            width="stretch", theme=None)
-
-    with tabs[1]:
-        style.section("Fault management", f"{len(active_alarms)} active")
-        style.alarm_list(ctx.oss.get_alarms())
-
-    with tabs[2]:
-        style.section("Audit log", "every tool call and change decision")
-        if ctx.audit.entries:
-            lines = []
-            for e in reversed(ctx.audit.entries[-40:]):
-                what = e.get("tool") or f"{e['kind']}: {e.get('decision')}"
-                args = json.dumps(e.get("args", ""), default=str)
-                lines.append(f"{escape(e['network_time'])} <b>{escape(what)}</b> {escape(args[:160])}")
-            style.html(f'<div class="noc-audit">{"<br>".join(lines)}</div>')
-        else:
-            style.empty_state("Nothing yet", "Tool calls and approvals appear here as the agent works.")
-        st.download_button(
-            "Download audit log (JSON lines)",
-            "\n".join(json.dumps(e, default=str) for e in ctx.audit.entries),
-            file_name=f"audit-{st.session_state.thread_id}.jsonl",
-            width="stretch", icon=":material/download:",
-        )
-
-    if presenter:
-        with tabs[3]:
-            style.section("Root cause", "hidden from the agent")
-            st.markdown(SCENARIOS[DEFAULT_SCENARIO].summary)
-            conflicts = ctx.oss.pci_conflicts()
-            if conflicts:
-                for cid, issues in conflicts.items():
-                    for i in issues:
-                        st.markdown(f":red-badge[PCI {i['type']}] seen from **{cid}**: PCI {i['pci']} on {', '.join(i['cells'])}")
-            else:
-                st.markdown(":green-badge[No PCI conflicts] in the network.")
-            style.section("Configuration changes today")
-            changes = pd.DataFrame(ctx.oss.get_cm_changes()).astype(str)  # values mix ints and text
-            st.dataframe(changes, hide_index=True, width="stretch")
-
-# --- agent run ---------------------------------------------------------------
-
-if pending_run is not None:
-    payload, question = pending_run
-    with run_area:
-        if question:
-            with st.chat_message("user", avatar=":material/person:"):
-                st.markdown(question)
-        run(agent, payload, messages, progress_slot, intro_slot)
+app = create_app()

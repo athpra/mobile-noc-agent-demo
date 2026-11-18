@@ -2,6 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](requirements.txt)
+[![TypeScript](https://img.shields.io/badge/TypeScript-React-3178C6.svg)](frontend/package.json)
 [![Cloudera AI](https://img.shields.io/badge/Cloudera%20AI-Inference%20Service-F96702.svg)](.project-metadata.yaml)
 
 ## Table of Contents
@@ -74,7 +75,7 @@ doesn't leaves the fault in place.
   go through the model.
 - **Audit log** of every tool call and decision, in the UI and in
   `output/audit.jsonl`.
-- **NOC console UI.** Network health tiles, a clickable sector map coloured by
+- **NOC console UI** (React + TypeScript). Network health tiles, a clickable sector map coloured by
   handover success, a KPI trend with change markers, an investigation progress
   strip and an approval card with the guardrail results and config diff.
 - **Presenter mode** (sidebar toggle) that draws the PCI clash on the map,
@@ -96,15 +97,29 @@ pip install -r requirements-dev.txt
 cp .env.example .env          # set CAII_BASE_URL, CAII_MODEL_NAME and CAII_API_KEY or CDP_TOKEN
 
 python scripts/check_scenario.py   # no LLM needed: checks the fault, guardrails, fix and sandbox
-pytest                             # includes a full graph run with a scripted model
-streamlit run app.py
+pytest                             # includes a full graph run and the web API with a scripted model
+python launch_app.py               # then open http://127.0.0.1:8090
 ```
 
 Any OpenAI-compatible endpoint with tool calling works for local runs.
 
+### Working on the front end
+
+The UI is a React + TypeScript app in [frontend/](frontend/), built with Vite.
+The built files in `frontend/dist` are committed, so Cloudera AI Workbench
+needs no Node.js; rebuild and commit them after changing the front end.
+
+```bash
+cd frontend
+npm ci
+npm run dev     # http://localhost:5173, proxies /api to python launch_app.py on 8090
+npm run lint    # oxlint
+npm run build   # strict type-check, then writes frontend/dist (served by app.py)
+```
+
 ## Architecture / Software Components
 
-![Functional architecture: the NOC engineer talks to the Streamlit app; the LangGraph agent reasons with the LLM, reads FM/PM/CM through trusted tools, runs analysis code in an untrusted sandbox, and changes the network only through propose_cm_change after a person approves](assets/architecture.png)
+![Functional architecture: the NOC engineer uses the web app (React front end, FastAPI server); the LangGraph agent reasons with the LLM, reads FM/PM/CM through trusted tools, runs analysis code in an untrusted sandbox, and changes the network only through propose_cm_change after a person approves](assets/architecture.png)
 
 Black arrows are requests and data; green arrows are the change path, which
 needs a person to approve. The agent's own code runs only in the sandbox
@@ -123,7 +138,7 @@ go-live.
 
 | Component | File | Notes |
 | --- | --- | --- |
-| UI | `app.py`, `launch_app.py`, `src/ui/` | Streamlit with Altair charts, bound to `127.0.0.1:$CDSW_APP_PORT` |
+| UI | `frontend/`, `app.py`, `src/ui/views.py`, `launch_app.py` | React + TypeScript single-page app (Vite, hand-written SVG charts), served with a JSON + server-sent-events API by FastAPI/uvicorn on `127.0.0.1:$CDSW_APP_PORT` |
 | Agent | `src/agent.py` | `create_react_agent`, system prompt, in-memory checkpointer |
 | LLM client | `src/llm.py`, `src/config.py` | `ChatOpenAI` against CAII; key from `CAII_API_KEY`, `/tmp/jwt`, or `CDP_TOKEN` |
 | Read tools | `src/tools/read_tools.py` | Alarms, KPIs, handover relations, neighbours, cell config, CM changes |
@@ -139,9 +154,10 @@ go-live.
 .project-metadata.yaml   AMP manifest (env vars, tasks, Application)
 METADATA.yaml            Blueprint catalog metadata
 cdsw-build.sh            Dependency install for CML
-launch_app.py            CML Application entrypoint
-app.py                   Streamlit UI
-src/                     Agent, tools, sandbox, synthetic network
+launch_app.py            CML Application entrypoint (starts the web server)
+app.py                   Web server: JSON API, agent runs, serves the built front end
+frontend/                React + TypeScript UI (source; built files in frontend/dist)
+src/                     Agent, tools, sandbox, synthetic network, UI view models
 scripts/                 install_dependencies.py, check_scenario.py, check_endpoint.py
 tests/                   Network, guardrail and full-graph tests
 deploy/                  CML deployment guide
@@ -241,8 +257,8 @@ yet. To add it:
    ```
 
    Check the field names against the `langchain-sandbox` version you
-   install. Streamlit already runs an event loop in some versions; if
-   `asyncio.run` complains, run the call in a worker thread.
+   install. `run_python` is called from the agent's worker thread, which
+   has no event loop of its own, so `asyncio.run` works there.
 3. **Register it.** In `get_sandbox()` in
    [src/sandbox/\_\_init\_\_.py](src/sandbox/__init__.py), add a `pyodide`
    branch that returns `PyodideRunner()`. Add `pyodide` to the
@@ -273,18 +289,21 @@ To add role-based access:
    private, add only the people who need it as collaborators, and leave
    *Allow Unauthenticated Access* off in the Application settings. This is the
    first and strongest control.
-2. **Confirm the user identity.** Print `st.context.headers` once in the app
-   and check which header your workspace's proxy sets to the signed-in user.
-   Use only that header in `approver_name()` in [app.py](app.py), so a
+2. **Confirm the user identity.** Log `request.headers` once in `decide()` in
+   [app.py](app.py) and check which header your workspace's proxy sets to the
+   signed-in user. Use only that header in `approver_name()` in app.py, so a
    user can't claim another identity through a header the proxy doesn't
    overwrite.
 3. **Define roles.** For example, add environment variables
    `NOC_APPROVERS` and `NOC_VIEWERS` (comma-separated usernames, or group
    names if you look groups up in your directory). Read them in
    `src/config.py`.
-4. **Enforce in the UI.** In `render_approval()` in `app.py`, disable
-   **Approve** and show who may approve when `approver_name()` is not in
-   `NOC_APPROVERS`. Viewers can still ask questions and see the evidence.
+4. **Enforce in the UI and the API.** In `decide()` in `app.py`, return 403
+   when `approver_name()` is not in `NOC_APPROVERS`. Add a `can_approve` flag
+   to the `state()` response, and in
+   [ApprovalCard.tsx](frontend/src/components/ApprovalCard.tsx) disable
+   **Approve** and show who may approve when it is false. Viewers can still
+   ask questions and see the evidence.
 5. **Enforce in the tool as well.** The UI check alone can be bypassed. In
    `propose_cm_change` ([src/tools/change_tool.py](src/tools/change_tool.py)),
    after `interrupt()` returns, treat the decision as rejected unless its

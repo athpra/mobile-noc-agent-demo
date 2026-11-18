@@ -62,6 +62,14 @@ own. The GPU requirement is on the Cloudera AI Inference Service endpoint.
 ## State and restarts
 
 The synthetic network, the agent's conversation and any pending approval are
-held in memory per browser session. Restarting the Application resets the
-scenario. The audit log is also appended to `output/audit.jsonl` in the
-project.
+held in memory per browser tab; reloading the page keeps them. Restarting the
+Application resets the scenario. The audit log is also appended to
+`output/audit.jsonl` in the project.
+
+## Front end
+
+The UI is a React + TypeScript app served prebuilt from `frontend/dist` by
+the same uvicorn process as the API, so the Application needs only the Python
+dependencies, not Node.js. Agent progress streams to the browser as
+server-sent events; if the workspace proxy buffers them, the page still
+notices when a run finishes by polling every few seconds.
