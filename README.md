@@ -316,5 +316,4 @@ Apache 2.0. See [LICENSE](LICENSE).
 
 ## Disclaimer
 
-This is a demo. The network, alarms and counters are synthetic. The local
-sandbox mode is not a security boundary.
+This blueprint is intended for Proof-of-Concept and research use only. It is not designed for production deployment. Use in production environments is at the user's own risk. The authors and contributors accept no liability for operational impacts or damages.
