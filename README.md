@@ -10,6 +10,7 @@
 - [Overview](#overview)
 - [Use Case](#use-case)
 - [Key Features](#key-features)
+- [Business Outcomes](#business-outcomes)
 - [Quickstart](#quickstart)
 - [Architecture / Software Components](#architecture--software-components)
 - [Repository Structure](#repository-structure)
@@ -80,6 +81,57 @@ doesn't leaves the fault in place.
   strip and an approval card with the guardrail results and config diff.
 - **Presenter mode** (sidebar toggle) that draws the PCI clash on the map,
   marks the commissioning event on the KPI chart and adds a root-cause tab.
+
+## Business Outcomes
+
+These are the outcomes the demo is designed to illustrate. They have not been
+measured; quantifying them needs a pilot on an operator's own data.
+
+**Network operations**
+
+- **Shorter time to repair.** The staged fault raises no alarm. Finding it by
+  hand means correlating a KPI drop, per-neighbour counters, the CM change log
+  and the neighbour list. The agent does this in one run and points to the
+  change that caused it.
+- **Silent faults found.** Degradations that only show in KPIs are caught
+  before they turn into customer complaints.
+- **Fewer bad changes.** Guardrails check every proposed change before a
+  person sees it, so a fix is less likely to create a new conflict.
+- **Confirmed recovery.** The agent checks the next ROP after the change and
+  only then writes the ticket note.
+
+**Customers**
+
+- Fewer failed handovers and dropped calls around new cells.
+- Lower risk when densifying the network with small cells, where PCI clashes
+  are common.
+
+**NOC teams**
+
+- Engineers review and approve instead of gathering and analysing data, so
+  each engineer can handle more incidents.
+- Less experienced engineers can resolve issues that would otherwise be
+  escalated, because the agent follows the steps a senior engineer would.
+- Consistent ticket notes for every incident.
+
+**Governance and risk**
+
+- A person approves the exact diff before anything changes.
+- Every tool call and decision is written to the audit log for compliance and
+  post-incident review.
+- Code the agent writes runs in a sandbox, separate from the tools that can
+  change the network.
+
+**Path to production**
+
+- The model and the app run on Cloudera AI, so network data stays in the
+  operator's environment.
+- The mock OSS has one method per REST endpoint and can be replaced with a real
+  adapter (see [Moving to a Real Network](#moving-to-a-real-network)), so the
+  demo can become the starting point for a pilot.
+
+**Limits of the demo.** The network is synthetic, covers only the radio side
+and stages a single fault type (a PCI conflict).
 
 ## Quickstart
 
